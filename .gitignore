@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.session
+*.session-journal
+recordings/
+recordings.sqlite3
+recordings.sqlite3-journal
+.env
