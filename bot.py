@@ -2,6 +2,7 @@
 # Recording-only Telegram bot. Uses only streams the operator is authorized to record.
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -15,7 +16,6 @@ from urllib.parse import urljoin, urlparse
 from telethon import TelegramClient, events
 from telethon.tl.types import DocumentAttributeVideo
 
-# Set these environment variables before starting the bot.
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -33,16 +33,14 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
-log = logging.getLogger("recording-bot")
+log = logging.getLogger("recording-boot")
 
 if not API_ID or not API_HASH or not BOT_TOKEN or not OWNER_ID:
     raise RuntimeError("Set API_ID, API_HASH, BOT_TOKEN and OWNER_ID environment variables.")
 
-bot = TelegramClient("recording_bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
-
 
 def db_connect():
-    return sqlite3.connect(DB_PATH)
+    return sqlite3.connect(DB_PATH, timeout=30)
 
 
 def init_db():
@@ -71,6 +69,10 @@ def init_db():
         conn.commit()
 
 
+init_db()
+bot = TelegramClient(os.path.join(BASE_DIR, "recording_bot_session"), API_ID, API_HASH)
+
+
 def save_playlist(title, url, added_by):
     with db_connect() as conn:
         conn.execute(
@@ -91,10 +93,11 @@ def replace_channels(playlist_id, channels):
             "VALUES(?,?,?,?,?)",
             [(playlist_id, n, u, h, g) for n, u, h, g in channels],
         )
-        conn.commit()
-        return conn.execute(
+        count = conn.execute(
             "SELECT COUNT(*) FROM channels WHERE playlist_id=?", (playlist_id,)
         ).fetchone()[0]
+        conn.commit()
+        return count
 
 
 def search_channels(query):
@@ -129,7 +132,7 @@ def parse_m3u(content, base_url):
         if line.startswith("#EXTINF:"):
             meta = line[len("#EXTINF:"):]
             parts = meta.split(",", 1)
-            pending_name = (parts[-1].strip().strip('"') if len(parts) > 1 else "Unnamed channel")
+            pending_name = parts[-1].strip().strip('"') if len(parts) > 1 else "Unnamed channel"
             match = re.search(r'group-title="([^"]*)"', meta, re.I)
             group = match.group(1).strip() if match else ""
             headers = {}
@@ -141,9 +144,7 @@ def parse_m3u(content, base_url):
                 if key in ("http-user-agent", "http-referrer", "http-referer"):
                     headers["User-Agent" if key == "http-user-agent" else "Referer"] = value
         elif line.startswith("#EXTHTTP:"):
-            # Header metadata is accepted only as ordinary HTTP request headers.
             try:
-                import json
                 extra = json.loads(line.split(":", 1)[1])
                 if isinstance(extra, dict):
                     headers.update({str(k): str(v) for k, v in extra.items()})
@@ -151,8 +152,12 @@ def parse_m3u(content, base_url):
                 pass
         elif not line.startswith("#") and pending_name is not None:
             header_text = "\r\n".join(f"{k}: {v}" for k, v in headers.items())
-            result.append((pending_name[:250] or "Unnamed channel",
-                           urljoin(base_url, line), header_text, group[:120]))
+            result.append((
+                pending_name[:250] or "Unnamed channel",
+                urljoin(base_url, line),
+                header_text,
+                group[:120],
+            ))
             pending_name, group, headers = None, "", {}
     return result
 
@@ -202,9 +207,10 @@ def split_recording(path):
     ]
     try:
         completed = subprocess.run(cmd, capture_output=True, timeout=1800)
+        parent = os.path.dirname(path) or "."
         parts = sorted(
-            os.path.join(os.path.dirname(path), n)
-            for n in os.listdir(os.path.dirname(path) or ".")
+            os.path.join(parent, n)
+            for n in os.listdir(parent)
             if n.startswith(os.path.basename(stem) + ".part") and n.endswith(".mp4")
         )
         parts = [p for p in parts if os.path.isfile(p) and os.path.getsize(p) > 1024]
@@ -225,10 +231,12 @@ async def record_channel(event, channel_id, duration_text, title):
         await event.reply("❌ FFmpeg is not installed on the server.")
         return
 
-    _, channel_name, stream_url, headers, group, playlist_title = channel
+    _, channel_name, stream_url, headers, _, playlist_title = channel
     seconds = parse_duration(duration_text)
     safe_title = re.sub(r"[^A-Za-z0-9._-]+", ".", title).strip("._")[:100] or f"channel_{channel_id}"
     path = os.path.join(OUTPUT_DIR, f"{safe_title}.{int(time.time())}.mp4")
+    parts = []
+
     status = await event.reply(
         f"🔴 **Recording started**\n📺 `{channel_name}`\n🆔 `{channel_id}`\n⏱ `{duration_text}`",
         parse_mode="md",
@@ -236,8 +244,7 @@ async def record_channel(event, channel_id, duration_text, title):
     try:
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-rw_timeout", "15000000", "-reconnect", "1",
-            "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
         ]
         if headers:
             cmd += ["-headers", headers.rstrip("\r\n") + "\r\n"]
@@ -255,6 +262,7 @@ async def record_channel(event, channel_id, duration_text, title):
             proc.kill()
             await proc.communicate()
             raise RuntimeError("Recording timed out.")
+
         if proc.returncode != 0 or not os.path.isfile(path) or os.path.getsize(path) < 1024:
             detail = (err or b"").decode("utf-8", "replace")[-450:]
             raise RuntimeError("FFmpeg could not record this stream. " + detail)
@@ -265,9 +273,14 @@ async def record_channel(event, channel_id, duration_text, title):
             caption = f"{title} — Part {index}/{total}" if total > 1 else title
             await status.edit(f"📤 **Uploading part {index}/{total}...**\n🎬 `{caption}`", parse_mode="md")
             await bot.send_file(
-                event.chat_id, part, caption=caption, supports_streaming=True,
+                event.chat_id,
+                part,
+                caption=caption,
+                supports_streaming=True,
                 attributes=[DocumentAttributeVideo(
-                    duration=max(1, seconds // total), w=1920, h=1080,
+                    duration=max(1, seconds // total),
+                    w=1920,
+                    h=1080,
                     supports_streaming=True,
                 )],
             )
@@ -280,7 +293,7 @@ async def record_channel(event, channel_id, duration_text, title):
         log.exception("Recording failed for channel %s", channel_id)
         await status.edit(f"❌ Recording failed: `{str(exc)[:300]}`", parse_mode="md")
     finally:
-        for item in locals().get("parts", []):
+        for item in parts:
             if item != path:
                 try:
                     os.remove(item)
@@ -329,7 +342,7 @@ async def channel_list(event):
         await event.reply("🔎 No matching channels. Owner can import a list with /addplaylist URL.")
         return
     messages, current = [], [f"🔎 **Channels matching `{query}`**"]
-    for channel_id, name, group, playlist in rows:
+    for channel_id, name, group, _ in rows:
         line = f"🆔 `{channel_id}` — {name}" + (f" [{group}]" if group else "")
         if sum(len(x) + 1 for x in current) + len(line) > 3500:
             messages.append("\n".join(current))
@@ -339,9 +352,11 @@ async def channel_list(event):
         messages.append("\n".join(current))
     for i, page in enumerate(messages, 1):
         await event.reply(
-            (f"📄 Page {i}/{len(messages)}\n" if len(messages) > 1 else "") + page +
-            "\n\nRecord: `/rec CHANNEL_ID 00:10:00 Title`",
-            parse_mode="md", link_preview=False,
+            (f"📄 Page {i}/{len(messages)}\n" if len(messages) > 1 else "")
+            + page
+            + "\n\nRecord: `/rec CHANNEL_ID 00:10:00 Title`",
+            parse_mode="md",
+            link_preview=False,
         )
 
 
@@ -375,10 +390,10 @@ async def start(event):
 
 
 async def main():
-    init_db()
-    log.info("Recording-only bot is running.")
+    await bot.start(bot_token=BOT_TOKEN)
+    log.info("Recording-boot bot is running.")
     await bot.run_until_disconnected()
 
 
 if __name__ == "__main__":
-    asyncio.get_event_loop().run_until_complete(main())
+    asyncio.run(main())
