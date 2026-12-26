@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -13,7 +14,7 @@ import time
 import urllib.request
 from urllib.parse import urljoin, urlparse
 
-from telethon import TelegramClient, events
+from telethon import Button, TelegramClient, events
 from telethon.tl.types import DocumentAttributeVideo
 
 API_ID = int(os.environ.get("API_ID", "0"))
@@ -334,6 +335,32 @@ async def add_playlist(event):
         await status.edit(f"❌ Import failed: `{str(exc)[:250]}`", parse_mode="md")
 
 
+# In-memory pagination state for /Channel_list button menus.
+CHANNEL_LIST_SESSIONS = {}
+CHANNELS_PER_PAGE = 8
+
+
+def channel_list_buttons(token, rows, page):
+    start = page * CHANNELS_PER_PAGE
+    visible = rows[start:start + CHANNELS_PER_PAGE]
+    buttons = []
+    for channel_id, name, group, _ in visible:
+        label = f"{channel_id} — {name}"
+        if group:
+            label += f" [{group}]"
+        buttons.append([Button.inline(label[:60], data=f"cl|s|{token}|{channel_id}".encode())])
+
+    total_pages = max(1, (len(rows) + CHANNELS_PER_PAGE - 1) // CHANNELS_PER_PAGE)
+    nav = [Button.inline("PAGE", data=b"cl|noop"),
+           Button.inline(f"{page + 1}/{total_pages}", data=b"cl|noop")]
+    if page > 0:
+        nav.insert(0, Button.inline("❮ BACK", data=f"cl|p|{token}|{page - 1}".encode()))
+    if page + 1 < total_pages:
+        nav.append(Button.inline("NEXT ❯", data=f"cl|p|{token}|{page + 1}".encode()))
+    buttons.append(nav)
+    return buttons
+
+
 @bot.on(events.NewMessage(pattern=r"(?is)^/Channel_list(?:@\w+)?\s+(.+?)\s*$"))
 async def channel_list(event):
     query = event.pattern_match.group(1).strip()
@@ -341,23 +368,89 @@ async def channel_list(event):
     if not rows:
         await event.reply("🔎 No matching channels. Owner can import a list with /addplaylist URL.")
         return
-    messages, current = [], [f"🔎 **Channels matching `{query}`**"]
-    for channel_id, name, group, _ in rows:
-        line = f"🆔 `{channel_id}` — {name}" + (f" [{group}]" if group else "")
-        if sum(len(x) + 1 for x in current) + len(line) > 3500:
-            messages.append("\n".join(current))
-            current = []
-        current.append(line)
-    if current:
-        messages.append("\n".join(current))
-    for i, page in enumerate(messages, 1):
-        await event.reply(
-            (f"📄 Page {i}/{len(messages)}\n" if len(messages) > 1 else "")
-            + page
-            + "\n\nRecord: `/rec CHANNEL_ID 00:10:00 Title`",
-            parse_mode="md",
+
+    token = secrets.token_hex(4)
+    CHANNEL_LIST_SESSIONS[token] = {
+        "user_id": event.sender_id,
+        "query": query,
+        "rows": rows,
+        "created": time.time(),
+    }
+    total_pages = max(1, (len(rows) + CHANNELS_PER_PAGE - 1) // CHANNELS_PER_PAGE)
+    await event.reply(
+        f"🔎 Channels matching: {query}\n📺 Found: {len(rows)}\n"
+        f"Select a channel below. Page 1/{total_pages}\n\n"
+        "After selecting, use the shown /rec command to start recording.",
+        buttons=channel_list_buttons(token, rows, 0),
+        link_preview=False,
+    )
+
+
+@bot.on(events.CallbackQuery(data=re.compile(rb"^cl\|")))
+async def channel_list_callback(event):
+    data = event.data.decode("utf-8", errors="ignore").split("|")
+    if len(data) == 2 and data[1] == "noop":
+        await event.answer()
+        return
+    if len(data) != 4:
+        await event.answer("Invalid menu. Run /Channel_list again.", alert=True)
+        return
+
+    action, token, value = data[1], data[2], data[3]
+    session = CHANNEL_LIST_SESSIONS.get(token)
+    if not session or time.time() - session["created"] > 1800:
+        CHANNEL_LIST_SESSIONS.pop(token, None)
+        await event.answer("This channel list expired. Run /Channel_list again.", alert=True)
+        return
+    if event.sender_id != session["user_id"]:
+        await event.answer("Please run /Channel_list yourself to use these buttons.", alert=True)
+        return
+
+    rows = session["rows"]
+    if action == "p":
+        try:
+            page = int(value)
+        except ValueError:
+            await event.answer("Invalid page.", alert=True)
+            return
+        total_pages = max(1, (len(rows) + CHANNELS_PER_PAGE - 1) // CHANNELS_PER_PAGE)
+        if not 0 <= page < total_pages:
+            await event.answer("That page does not exist.", alert=True)
+            return
+        await event.edit(
+            f"🔎 Channels matching: {session['query']}\n📺 Found: {len(rows)}\n"
+            f"Select a channel below. Page {page + 1}/{total_pages}\n\n"
+            "After selecting, use the shown /rec command to start recording.",
+            buttons=channel_list_buttons(token, rows, page),
             link_preview=False,
         )
+        await event.answer()
+        return
+
+    if action == "s":
+        try:
+            channel_id = int(value)
+        except ValueError:
+            await event.answer("Invalid channel.", alert=True)
+            return
+        selected = next((row for row in rows if int(row[0]) == channel_id), None)
+        if not selected:
+            await event.answer("Channel not found in this result.", alert=True)
+            return
+        _, name, group, playlist_title = selected
+        safe_title = re.sub(r"\s+", " ", name).strip()[:100]
+        await event.edit(
+            f"✅ Selected channel\n📺 {name}\n🆔 {channel_id}\n"
+            f"📂 {group or playlist_title}\n\n"
+            f"To record, send:\n/rec {channel_id} 00:10:00 {safe_title}\n\n"
+            "Change 00:10:00 to your required duration and edit the title if needed.",
+            buttons=[[Button.inline("🔙 Back to channel list", data=f"cl|p|{token}|0".encode())]],
+            link_preview=False,
+        )
+        await event.answer("Channel selected")
+        return
+
+    await event.answer("Unknown action.", alert=True)
 
 
 async def handle_record_command(event):
