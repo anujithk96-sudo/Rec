@@ -17,13 +17,16 @@ from urllib.parse import urljoin, urlparse
 from telethon import Button, TelegramClient, events
 from telethon.errors import UserNotParticipantError
 from telethon.tl.functions.channels import GetParticipantRequest
-from telethon.tl.types import DocumentAttributeVideo
+from telethon.tl.functions.messages import SendReactionRequest
+from telethon.tl.types import DocumentAttributeVideo, ReactionEmoji
 
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 FORCE_SUB_CHANNEL = os.environ.get("FORCE_SUB_CHANNEL", "Allu_Otts").lstrip("@").strip()
+COMMAND_REACTION_EMOJI = os.environ.get("COMMAND_REACTION_EMOJI", "⚡").strip() or "⚡"
+THUMB_SEEK_SECONDS = int(os.environ.get("THUMB_SEEK_SECONDS", "5"))
 
 ADMIN_IDS = {OWNER_ID}
 for _raw_admin in os.environ.get("ADMIN_IDS", "").split(","):
@@ -116,6 +119,22 @@ bot = TelegramClient(os.path.join(BASE_DIR, "recording_bot_session"), API_ID, AP
 # Per-user active recording task count.
 USER_ACTIVE_TASKS = {}
 TASK_LOCK = asyncio.Lock()
+
+
+async def react_to_event(event, emoji=COMMAND_REACTION_EMOJI):
+    if not emoji:
+        return
+    try:
+        peer = await bot.get_input_entity(event.chat_id)
+        await bot(
+            SendReactionRequest(
+                peer=peer,
+                msg_id=event.id,
+                reaction=[ReactionEmoji(emoticon=emoji)],
+            )
+        )
+    except Exception as exc:
+        log.debug("Reaction skipped for msg %s: %s", getattr(event, "id", None), exc)
 
 
 def force_sub_buttons():
@@ -240,6 +259,30 @@ def build_video_caption(title, channel_name, channel_id, duration_text, part_ind
         f"> Powered by Anujith & Vishnu❤️\n"
         f"> @Allu_Otts"
     )
+
+
+def extract_thumbnail(video_path, seek_seconds=THUMB_SEEK_SECONDS):
+    if not shutil.which("ffmpeg"):
+        return None
+    thumb_path = video_path + ".thumb.jpg"
+    seek_candidates = [max(1, int(seek_seconds)), 0]
+    for ss in seek_candidates:
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", str(ss),
+            "-i", video_path,
+            "-frames:v", "1",
+            "-vf", "scale=640:-1:force_original_aspect_ratio=decrease",
+            "-q:v", "2",
+            thumb_path,
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=30)
+            if res.returncode == 0 and os.path.isfile(thumb_path) and os.path.getsize(thumb_path) > 512:
+                return thumb_path
+        except Exception:
+            log.exception("Thumbnail extraction failed at ss=%s", ss)
+    return None
 
 
 def save_playlist(title, url, added_by):
@@ -417,6 +460,7 @@ async def record_channel(event, channel_id, duration_text, title):
     safe_title = re.sub(r"[^A-Za-z0-9._-]+", ".", title).strip("._")[:100] or f"channel_{channel_id}"
     path = os.path.join(OUTPUT_DIR, f"{safe_title}.{int(time.time())}.mp4")
     parts = []
+    thumbs = []
     status = None
 
     try:
@@ -460,10 +504,15 @@ async def record_channel(event, channel_id, duration_text, title):
                 part_index=index if total > 1 else None,
                 total_parts=total if total > 1 else None,
             )
+            thumb_path = await asyncio.to_thread(extract_thumbnail, part, THUMB_SEEK_SECONDS)
+            if thumb_path:
+                thumbs.append(thumb_path)
+
             await status.edit(f"📤 **Uploading part {index}/{total}...**", parse_mode="md")
             await bot.send_file(
                 event.chat_id,
                 part,
+                thumb=thumb_path,
                 caption=caption,
                 supports_streaming=True,
                 attributes=[DocumentAttributeVideo(
@@ -491,6 +540,12 @@ async def record_channel(event, channel_id, duration_text, title):
             else:
                 USER_ACTIVE_TASKS.pop(user_id, None)
 
+        for thumb in thumbs:
+            try:
+                if os.path.exists(thumb):
+                    os.remove(thumb)
+            except OSError:
+                pass
         for item in parts:
             if item != path:
                 try:
@@ -580,6 +635,7 @@ async def add_playlist(event):
     if not is_admin(event.sender_id):
         await event.reply("⛔ Only admins can import a playlist.")
         return
+    await react_to_event(event)
     url = event.pattern_match.group(1).strip()
     if urlparse(url).scheme not in ("http", "https"):
         await event.reply("❌ Enter a valid HTTP/HTTPS M3U or M3U8 URL.")
@@ -629,13 +685,22 @@ def channel_list_buttons(token, rows, page):
     return buttons
 
 
-@bot.on(events.NewMessage(pattern=r"(?is)^/Channel_list(?:@\w+)?\s+(.+?)\s*$"))
+@bot.on(events.NewMessage(pattern=r"(?is)^/Channel_list(?:@\w+)?(?:\s+(.+?))?\s*$"))
 async def channel_list(event):
     if not await check_force_sub_event(event):
         return
     if not await check_subscription_event(event):
         return
-    query = event.pattern_match.group(1).strip()
+    await react_to_event(event)
+    query = (event.pattern_match.group(1) or "").strip()
+    if not query:
+        await event.reply(
+            "🔎 **Search channels and show IDs**\n\n"
+            "Usage: `/Channel_list NAME`\n"
+            "Example: `/Channel_list Sun`",
+            parse_mode="md",
+        )
+        return
     rows = search_channels(query)
     if not rows:
         await event.reply("🔎 No matching channels. Admin can import a list with /addplaylist URL.")
@@ -739,19 +804,35 @@ async def handle_record_command(event):
         return
     if not await check_subscription_event(event):
         return
+    await react_to_event(event)
     match = event.pattern_match
-    channel_id = int(match.group(1))
-    duration = match.group(2)
-    title = re.sub(r"\s+", " ", match.group(3).strip())[:180]
+    cmd_name = match.group(1).lower()
+    args = (match.group(2) or "").strip()
+    parsed = re.match(
+        r"^(\d+)\s+(\d{1,6}:\d{2}:\d{2}|\d{1,6}:\d{2}|\d+)\s+(.+?)$",
+        args,
+    )
+    if not parsed:
+        await event.reply(
+            f"❌ Invalid format.\n"
+            f"Usage: `/{cmd_name} ID HH:MM:SS Title`\n"
+            f"Example: `/{cmd_name} 123 00:10:00 News`",
+            parse_mode="md",
+        )
+        return
+    channel_id = int(parsed.group(1))
+    duration = parsed.group(2)
+    title = re.sub(r"\s+", " ", parsed.group(3).strip())[:180]
     try:
         await record_channel(event, channel_id, duration, title)
     except ValueError as exc:
-        await event.reply(f"❌ {exc}\nExample: `/rec 123 00:10:00 News`", parse_mode="md")
+        await event.reply(f"❌ {exc}\nExample: `/{cmd_name} 123 00:10:00 News`", parse_mode="md")
 
 
-for command in ("rec", "record", "recording"):
-    pattern = rf"(?is)^/{command}(?:@\w+)?\s+(\d+)\s+(\d{{1,6}}:\d{{2}}:\d{{2}}|\d{{1,6}}:\d{{2}}|\d+)\s+(.+?)\s*$"
-    bot.add_event_handler(handle_record_command, events.NewMessage(pattern=pattern))
+bot.add_event_handler(
+    handle_record_command,
+    events.NewMessage(pattern=r"(?is)^/(rec|record|recording)(?:@\w+)?(?:\s+(.*))?$"),
+)
 
 
 @bot.on(events.NewMessage(pattern=r"(?i)^/start(?:@\w+)?$"))
