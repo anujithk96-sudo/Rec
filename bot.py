@@ -15,12 +15,21 @@ import urllib.request
 from urllib.parse import urljoin, urlparse
 
 from telethon import Button, TelegramClient, events
+from telethon.errors import UserNotParticipantError
+from telethon.tl.functions.channels import GetParticipantRequest
 from telethon.tl.types import DocumentAttributeVideo
 
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
+FORCE_SUB_CHANNEL = os.environ.get("FORCE_SUB_CHANNEL", "Allu_Otts").lstrip("@").strip()
+
+ADMIN_IDS = {OWNER_ID}
+for _raw_admin in os.environ.get("ADMIN_IDS", "").split(","):
+    _raw_admin = _raw_admin.strip()
+    if _raw_admin.isdigit():
+        ADMIN_IDS.add(int(_raw_admin))
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(BASE_DIR, "recordings")
@@ -28,6 +37,18 @@ DB_PATH = os.path.join(BASE_DIR, "recordings.sqlite3")
 SEGMENT_SECONDS = 40 * 60
 MAX_RECORD_SECONDS = 24 * 60 * 60
 MAX_PLAYLIST_BYTES = 30 * 1024 * 1024
+MAX_USER_TASKS = 2
+
+NO_SUB_MESSAGE = (
+    "🔒 You haven't subscribed yet.\n\n"
+    "Check /plan and contact the owner to get a subscription."
+)
+
+FORCE_SUB_MESSAGE = (
+    "🔒 **Join Our Channel First!**\n\n"
+    f"You must join @{FORCE_SUB_CHANNEL} to use this bot.\n"
+    "Click **Update Channel** below to join, then tap **Try Again**."
+)
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 logging.basicConfig(
@@ -38,6 +59,10 @@ log = logging.getLogger("recording-boot")
 
 if not API_ID or not API_HASH or not BOT_TOKEN or not OWNER_ID:
     raise RuntimeError("Set API_ID, API_HASH, BOT_TOKEN and OWNER_ID environment variables.")
+
+
+def is_admin(user_id):
+    return int(user_id or 0) in ADMIN_IDS
 
 
 def db_connect():
@@ -67,11 +92,154 @@ def init_db():
                 FOREIGN KEY(playlist_id) REFERENCES playlists(id)
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS premium_users (
+                user_id INTEGER PRIMARY KEY,
+                expires_at REAL NOT NULL,
+                added_by INTEGER NOT NULL,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS rec_premium_users (
+                user_id INTEGER PRIMARY KEY,
+                added_by INTEGER NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         conn.commit()
 
 
 init_db()
 bot = TelegramClient(os.path.join(BASE_DIR, "recording_bot_session"), API_ID, API_HASH)
+
+# Per-user active recording task count.
+USER_ACTIVE_TASKS = {}
+TASK_LOCK = asyncio.Lock()
+
+
+def force_sub_buttons():
+    return [
+        [Button.url("📢 Update Channel", f"https://t.me/{FORCE_SUB_CHANNEL}")],
+        [Button.inline("🔄 Try Again", data=b"fsub|retry")],
+    ]
+
+
+async def is_user_in_force_sub_channel(user_id):
+    if not FORCE_SUB_CHANNEL:
+        return True
+    uid = int(user_id or 0)
+    if uid <= 0:
+        return False
+    try:
+        entity = await bot.get_entity(FORCE_SUB_CHANNEL)
+        await bot(GetParticipantRequest(channel=entity, participant=uid))
+        return True
+    except UserNotParticipantError:
+        return False
+    except Exception as exc:
+        log.warning("Force-sub check failed for user %s: %s", uid, exc)
+        return False
+
+
+async def check_force_sub_event(event):
+    if await is_user_in_force_sub_channel(event.sender_id):
+        return True
+    await event.reply(FORCE_SUB_MESSAGE, buttons=force_sub_buttons(), link_preview=False)
+    return False
+
+
+def add_premium(user_id, days, added_by):
+    expires_at = time.time() + (days * 86400)
+    with db_connect() as conn:
+        conn.execute(
+            "INSERT INTO premium_users(user_id, expires_at, added_by) VALUES(?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET expires_at=excluded.expires_at, "
+            "added_by=excluded.added_by, updated_at=CURRENT_TIMESTAMP",
+            (int(user_id), float(expires_at), int(added_by)),
+        )
+        conn.commit()
+    return expires_at
+
+
+def remove_premium(user_id):
+    with db_connect() as conn:
+        cur = conn.execute("DELETE FROM premium_users WHERE user_id=?", (int(user_id),))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def has_active_premium(user_id):
+    uid = int(user_id or 0)
+    if is_admin(uid):
+        return True
+    now = time.time()
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT expires_at FROM premium_users WHERE user_id=?", (uid,)
+        ).fetchone()
+        if not row:
+            return False
+        if float(row[0]) <= now:
+            conn.execute("DELETE FROM premium_users WHERE user_id=?", (uid,))
+            conn.commit()
+            return False
+        return True
+
+
+def add_rec_premium(user_id, added_by):
+    with db_connect() as conn:
+        conn.execute(
+            "INSERT INTO rec_premium_users(user_id, added_by) VALUES(?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET added_by=excluded.added_by",
+            (int(user_id), int(added_by)),
+        )
+        conn.commit()
+
+
+def remove_rec_premium(user_id):
+    with db_connect() as conn:
+        cur = conn.execute("DELETE FROM rec_premium_users WHERE user_id=?", (int(user_id),))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def has_rec_access(user_id):
+    uid = int(user_id or 0)
+    if has_active_premium(uid):
+        return True
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM rec_premium_users WHERE user_id=?", (uid,)
+        ).fetchone()
+        return row is not None
+
+
+async def check_subscription_event(event):
+    if has_rec_access(event.sender_id):
+        return True
+    await event.reply(NO_SUB_MESSAGE)
+    return False
+
+
+def format_hms(seconds):
+    total = max(0, int(seconds))
+    h = total // 3600
+    m = (total % 3600) // 60
+    s = total % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def build_video_caption(title, channel_name, channel_id, duration_text, part_index=None, total_parts=None):
+    title_line = f"{title} (Part {part_index}/{total_parts})" if total_parts and total_parts > 1 else title
+    return (
+        f"🎬 Title: {title_line}\n\n"
+        f"📺 Channel Name 😊 {channel_name}\n"
+        f"🥰 Channel 🆔 {channel_id}\n"
+        f"🕒 Time: {duration_text}\n\n"
+        f"> Powered by Anujith & Vishnu❤️\n"
+        f"> @Allu_Otts"
+    )
 
 
 def save_playlist(title, url, added_by):
@@ -224,6 +392,7 @@ def split_recording(path):
 
 
 async def record_channel(event, channel_id, duration_text, title):
+    user_id = int(event.sender_id or 0)
     channel = get_channel(channel_id)
     if not channel:
         await event.reply(f"❌ Channel ID `{channel_id}` not found. Use /Channel_list NAME.", parse_mode="md")
@@ -232,17 +401,29 @@ async def record_channel(event, channel_id, duration_text, title):
         await event.reply("❌ FFmpeg is not installed on the server.")
         return
 
-    _, channel_name, stream_url, headers, _, playlist_title = channel
+    _, channel_name, stream_url, headers, _, _ = channel
     seconds = parse_duration(duration_text)
+    formatted_duration = format_hms(seconds)
+
+    async with TASK_LOCK:
+        active_count = USER_ACTIVE_TASKS.get(user_id, 0)
+        if active_count >= MAX_USER_TASKS:
+            await event.reply(
+                f"⚠️ Task limit reached! You can run at most {MAX_USER_TASKS} recording tasks at once."
+            )
+            return
+        USER_ACTIVE_TASKS[user_id] = active_count + 1
+
     safe_title = re.sub(r"[^A-Za-z0-9._-]+", ".", title).strip("._")[:100] or f"channel_{channel_id}"
     path = os.path.join(OUTPUT_DIR, f"{safe_title}.{int(time.time())}.mp4")
     parts = []
+    status = None
 
-    status = await event.reply(
-        f"🔴 **Recording started**\n📺 `{channel_name}`\n🆔 `{channel_id}`\n⏱ `{duration_text}`",
-        parse_mode="md",
-    )
     try:
+        status = await event.reply(
+            f"🔴 **Recording started**\n📺 `{channel_name}`\n🆔 `{channel_id}`\n⏱ `{formatted_duration}`",
+            parse_mode="md",
+        )
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
@@ -271,8 +452,15 @@ async def record_channel(event, channel_id, duration_text, title):
         parts = await asyncio.to_thread(split_recording, path)
         total = len(parts)
         for index, part in enumerate(parts, 1):
-            caption = f"{title} — Part {index}/{total}" if total > 1 else title
-            await status.edit(f"📤 **Uploading part {index}/{total}...**\n🎬 `{caption}`", parse_mode="md")
+            caption = build_video_caption(
+                title=title,
+                channel_name=channel_name,
+                channel_id=channel_id,
+                duration_text=formatted_duration,
+                part_index=index if total > 1 else None,
+                total_parts=total if total > 1 else None,
+            )
+            await status.edit(f"📤 **Uploading part {index}/{total}...**", parse_mode="md")
             await bot.send_file(
                 event.chat_id,
                 part,
@@ -285,15 +473,24 @@ async def record_channel(event, channel_id, duration_text, title):
                     supports_streaming=True,
                 )],
             )
-        await status.edit(
-            f"✅ **Recording completed**\n📚 `{playlist_title}`\n📺 `{channel_name}`\n"
-            f"🆔 `{channel_id}`\n🎬 `{title}`\n⏱ `{duration_text}`\n🧩 Parts: `{total}`",
-            parse_mode="md",
-        )
+        try:
+            await status.delete()
+        except Exception:
+            pass
     except Exception as exc:
         log.exception("Recording failed for channel %s", channel_id)
-        await status.edit(f"❌ Recording failed: `{str(exc)[:300]}`", parse_mode="md")
+        if status:
+            await status.edit(f"❌ Recording failed: `{str(exc)[:300]}`", parse_mode="md")
+        else:
+            await event.reply(f"❌ Recording failed: `{str(exc)[:300]}`", parse_mode="md")
     finally:
+        async with TASK_LOCK:
+            remaining = USER_ACTIVE_TASKS.get(user_id, 1) - 1
+            if remaining > 0:
+                USER_ACTIVE_TASKS[user_id] = remaining
+            else:
+                USER_ACTIVE_TASKS.pop(user_id, None)
+
         for item in parts:
             if item != path:
                 try:
@@ -307,10 +504,81 @@ async def record_channel(event, channel_id, duration_text, title):
             pass
 
 
+@bot.on(events.CallbackQuery(data=b"fsub|retry"))
+async def force_sub_retry_callback(event):
+    if await is_user_in_force_sub_channel(event.sender_id):
+        await event.answer("✅ Verified! You can use the bot now.", alert=False)
+        await event.edit(
+            f"✅ Thank you for joining @{FORCE_SUB_CHANNEL}!\n\n"
+            "You can now use the bot. Send /start to continue.",
+            buttons=None,
+            link_preview=False,
+        )
+    else:
+        await event.answer(
+            f"❌ You haven't joined @{FORCE_SUB_CHANNEL} yet. Please join first and tap Try Again.",
+            alert=True,
+        )
+
+
+@bot.on(events.NewMessage(pattern=r"(?is)^/addpremium(?:@\w+)?\s+(\d+)\s+(\d+)\s*$"))
+async def cmd_add_premium(event):
+    if not is_admin(event.sender_id):
+        await event.reply("⛔ Only admins can use /addpremium.")
+        return
+    target_id = int(event.pattern_match.group(1))
+    days = int(event.pattern_match.group(2))
+    if days <= 0:
+        await event.reply("❌ Days must be greater than 0.")
+        return
+    expires_at = add_premium(target_id, days, event.sender_id)
+    exp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expires_at))
+    await event.reply(
+        f"✅ Premium added for `{target_id}` ({days} days).\nExpires: `{exp_str}`",
+        parse_mode="md",
+    )
+
+
+@bot.on(events.NewMessage(pattern=r"(?is)^/removepremium(?:@\w+)?\s+(\d+)\s*$"))
+async def cmd_remove_premium(event):
+    if not is_admin(event.sender_id):
+        await event.reply("⛔ Only admins can use /removepremium.")
+        return
+    target_id = int(event.pattern_match.group(1))
+    removed = remove_premium(target_id)
+    if removed:
+        await event.reply(f"✅ Premium removed for `{target_id}`.", parse_mode="md")
+    else:
+        await event.reply(f"ℹ️ User `{target_id}` had no active premium entry.", parse_mode="md")
+
+
+@bot.on(events.NewMessage(pattern=r"(?is)^/addrecpremium(?:@\w+)?\s+(\d+)\s*$"))
+async def cmd_add_rec_premium(event):
+    if not is_admin(event.sender_id):
+        await event.reply("⛔ Only admins can use /addrecpremium.")
+        return
+    target_id = int(event.pattern_match.group(1))
+    add_rec_premium(target_id, event.sender_id)
+    await event.reply(f"✅ Recording access granted to `{target_id}`.", parse_mode="md")
+
+
+@bot.on(events.NewMessage(pattern=r"(?is)^/removerecpremium(?:@\w+)?\s+(\d+)\s*$"))
+async def cmd_remove_rec_premium(event):
+    if not is_admin(event.sender_id):
+        await event.reply("⛔ Only admins can use /removerecpremium.")
+        return
+    target_id = int(event.pattern_match.group(1))
+    removed = remove_rec_premium(target_id)
+    if removed:
+        await event.reply(f"✅ Recording access removed from `{target_id}`.", parse_mode="md")
+    else:
+        await event.reply(f"ℹ️ User `{target_id}` had no recording access entry.", parse_mode="md")
+
+
 @bot.on(events.NewMessage(pattern=r"(?is)^/addplaylist(?:@\w+)?\s+(https?://\S+)\s*$"))
 async def add_playlist(event):
-    if event.sender_id != OWNER_ID:
-        await event.reply("⛔ Only the bot owner can import a playlist.")
+    if not is_admin(event.sender_id):
+        await event.reply("⛔ Only admins can import a playlist.")
         return
     url = event.pattern_match.group(1).strip()
     if urlparse(url).scheme not in ("http", "https"):
@@ -363,10 +631,14 @@ def channel_list_buttons(token, rows, page):
 
 @bot.on(events.NewMessage(pattern=r"(?is)^/Channel_list(?:@\w+)?\s+(.+?)\s*$"))
 async def channel_list(event):
+    if not await check_force_sub_event(event):
+        return
+    if not await check_subscription_event(event):
+        return
     query = event.pattern_match.group(1).strip()
     rows = search_channels(query)
     if not rows:
-        await event.reply("🔎 No matching channels. Owner can import a list with /addplaylist URL.")
+        await event.reply("🔎 No matching channels. Admin can import a list with /addplaylist URL.")
         return
 
     token = secrets.token_hex(4)
@@ -388,6 +660,15 @@ async def channel_list(event):
 
 @bot.on(events.CallbackQuery(data=re.compile(rb"^cl\|")))
 async def channel_list_callback(event):
+    if not await is_user_in_force_sub_channel(event.sender_id):
+        await event.answer(
+            f"Please join @{FORCE_SUB_CHANNEL} first and try again.",
+            alert=True,
+        )
+        return
+    if not has_rec_access(event.sender_id):
+        await event.answer("🔒 You haven't subscribed yet. Check /plan.", alert=True)
+        return
     data = event.data.decode("utf-8", errors="ignore").split("|")
     if len(data) == 2 and data[1] == "noop":
         await event.answer()
@@ -454,6 +735,10 @@ async def channel_list_callback(event):
 
 
 async def handle_record_command(event):
+    if not await check_force_sub_event(event):
+        return
+    if not await check_subscription_event(event):
+        return
     match = event.pattern_match
     channel_id = int(match.group(1))
     duration = match.group(2)
@@ -471,13 +756,20 @@ for command in ("rec", "record", "recording"):
 
 @bot.on(events.NewMessage(pattern=r"(?i)^/start(?:@\w+)?$"))
 async def start(event):
+    if not await check_force_sub_event(event):
+        return
     await event.reply(
         "**Recording Bot**\n\n"
-        "`/addplaylist M3U_URL` — owner imports an authorized M3U/M3U8 list\n"
+        "`/addplaylist M3U_URL` — admin imports an authorized M3U/M3U8 list\n"
         "`/Channel_list NAME` — search channels and show IDs\n"
         "`/rec ID HH:MM:SS Title` — record a channel\n"
         "`/record ID HH:MM:SS Title`\n"
         "`/recording ID HH:MM:SS Title`\n\n"
+        "Admin commands:\n"
+        "`/addpremium USER_ID DAYS`\n"
+        "`/removepremium USER_ID`\n"
+        "`/addrecpremium USER_ID`\n"
+        "`/removerecpremium USER_ID`\n\n"
         "Only record streams you own or are authorized to record."
     )
 
